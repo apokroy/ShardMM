@@ -42,7 +42,7 @@ interface
 {$R-}{$Q-}{$INLINE ON}
 
 /// large block of at least aSize bytes
-function  LargeGetMem(aSize: NativeUInt): Pointer;
+function  LargeGetMem(aSize: NativeUInt; aZero: Boolean = False): Pointer;
 procedure LargeFreeMem(aMemory: Pointer);
 /// new size in place (above MediumMaxSize); False - beyond the reservation
 function  LargeResize(aMemory: Pointer; aSize: NativeUInt): Boolean;
@@ -287,14 +287,19 @@ begin
 end;
 
 // A block with at least aNeed bytes committed: from the cache or a new reservation
-function AcquireBlock(aNeed: NativeUInt): PLargeBlock;
+function AcquireBlock(aNeed: NativeUInt; out aReused: NativeUInt): PLargeBlock;
 var
   block: PLargeBlock;
 begin
   block := CacheTake(aNeed);
   if block = nil then
-    block := ReserveBlock(aNeed)
-  else if block.Committed < aNeed then
+  begin
+    aReused := 0;
+    Exit(ReserveBlock(aNeed));
+  end;
+  // A cached block can hold old data past Usable after a shrink. Windows zeroes any new commit.
+  aReused := block.Committed - SizeOf(TLargeBlock);
+  if block.Committed < aNeed then
   begin
     if not CommitRange(NativeUInt(block) + block.Committed, aNeed - block.Committed) then
     begin
@@ -309,14 +314,21 @@ begin
   Result := block;
 end;
 
-function LargeGetMem(aSize: NativeUInt): Pointer;
+function LargeGetMem(aSize: NativeUInt; aZero: Boolean): Pointer;
 var
   block: PLargeBlock;
+  reused: NativeUInt;
 begin
-  block := AcquireBlock(RoundLarge(aSize + SizeOf(TLargeBlock)));
+  block := AcquireBlock(RoundLarge(aSize + SizeOf(TLargeBlock)), reused);
   block.Usable := RoundRequest(aSize);
   block.Magic := LargeLiveMagic;
   Result := Pointer(NativeUInt(block) + SizeOf(TLargeBlock));
+  if aZero and (reused <> 0) then
+  begin
+    if reused > aSize then
+      reused := aSize;
+    FillChar(Result^, reused, 0);
+  end;
 end;
 
 procedure LargeFreeMem(aMemory: Pointer);

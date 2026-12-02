@@ -311,6 +311,8 @@ asm
   // at the end of the list rcx is nil, and a prefetch never faults. The register is rcx and not
   // r8-r15: dcc64 drops the REX prefix of prefetchw and would encode [r8] as [rax]
   prefetchw [rcx]
+  // The next item can span a second cache line.
+  prefetchw [rcx + 64]
   add qword ptr [rdx + TSmallPage.FUsed], 1
 end;
 
@@ -401,7 +403,15 @@ end;
 function ShardAllocMem(aSize: NativeInt): Pointer;
 var
   block: Pointer;
+  heap: PThreadHeap;
 begin
+  if aSize > MediumMaxSize then
+  begin
+    heap := ThreadHeap;
+    ProcessMediumThreadFree(heap);
+    CheckPoolReserve;
+    Exit(LargeGetMem(aSize, True));
+  end;
   block := ShardGetMem(aSize);
   if block <> nil then
     FillChar(block^, aSize, 0);
@@ -411,12 +421,9 @@ end;
 // In place: a small block while the new size is within its class and not below a quarter of it; a
 // medium block of the own thread - always when shrinking, and when growing if a free chunk follows;
 // a large block - within its reservation (one shrunk by no more than half is left alone). Otherwise
-// the block moves, with headroom when growing: a half plus 32 bytes for small blocks, a quarter for
-// medium ones, 1/16 for large ones. Without the 32 bytes a short string appended character by
-// character moves to the next class on every step, and XPath over a libxml2 DOM (LX2Bench) runs 8 %
-// longer; with a quarter instead of a half a string grown by concatenation moves twice as often and
-// the AppBench concat scenario runs 4-5 % longer, for 2-5 % less memory held. A small block that
-// stays in place never gets here: ShardReallocMem answers it
+// the block moves. For a growing request up to SmallDirectMax the target is twice the request
+// plus 32 bytes. Larger small requests get half the request plus 32 bytes extra, medium requests
+// get a quarter extra and large requests get 1/16 extra.
 function ReallocMemSlow(aMemory: Pointer; aSize: NativeInt): Pointer;
 var
   size, oldsize, grown: NativeUInt;
@@ -473,7 +480,9 @@ begin
 
   grown := size;
   if size > oldsize then
-    if size <= SmallMaxSize then
+    if size <= SmallDirectMax then
+      Inc(grown, size + 32)
+    else if size <= SmallMaxSize then
       Inc(grown, size shr 1 + 32)
     else if size <= MediumMaxSize then
       Inc(grown, size shr 2)

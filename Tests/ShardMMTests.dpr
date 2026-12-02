@@ -662,6 +662,16 @@ begin
   FreeMem(P);
 
 {$IFNDEF MM_RTL}
+  // At exactly half the requested size, rounding the commit up retains the old tail.
+  GetMem(P, 16 * MB);
+  FillChar(P^, 16 * MB, $A5);
+  ReallocMem(P, 8 * MB);
+  FreeMem(P);
+  P := AllocMem(16 * MB);
+  Bad := FirstNonZero(P, 16 * MB);
+  Check(Bad < 0, Format('AllocMem after shrinking a cached block: non-zero byte at offset %d', [Bad]));
+  FreeMem(P);
+
   for Size in DirectSizes do
   begin
     P := ShardGetMem(Size);
@@ -790,7 +800,10 @@ begin
     P := Q;
     ReallocMem(Q, C + 1);
     Check(Q <> P, Format('class %d: growth beyond the class kept the block in place', [C]));
-    Grown := C + 1 + (C + 1) shr 1 + 32;
+    if C + 1 <= SmallDirectMax then
+      Grown := 2 * (C + 1) + 32
+    else
+      Grown := C + 1 + (C + 1) shr 1 + 32;
     if Grown <= SmallMaxSize then
       Check(SmallPageOf(Q).FItemSize = NativeUInt(ExpectedClass(Grown)),
         Format('class %d: growth to %d went to class %d, not %d with the headroom',

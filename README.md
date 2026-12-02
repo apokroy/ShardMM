@@ -186,11 +186,11 @@ place about twenty; everything else jumps to the slow path in Pascal with the sa
   table and without a nil check. Only `TSmallClass.SetFirst`, the single place where the first page of
   a class changes, writes the array. Blocks of 2-16 KB are allocated through the class table: their
   pages hold few items, and `SetFirst` would rewrite dozens of array entries on every change.
-- **The next free item is prefetched.** Having taken an item, `ShardGetMem` issues `prefetchw` for
-  the next one: the next allocation of the class reads its link, and the caller writes into it. When
-  the items come back from another core (`pipeline` of AppBench) this saves 8-10 %; in the scenarios
-  of one thread the difference is within the noise. The next item is kept in `rcx`: dcc64 encodes
-  `prefetchw` with `r8`-`r15` without the REX prefix, so `[r8]` would become `[rax]`.
+- **The next free item is prefetched.** After popping an item, `ShardGetMem` issues `prefetchw`
+  for the next free address and for the address 64 bytes past it. The next allocation reads the
+  link, and the caller can start writing as soon as it receives the block. In AppBench `pipeline`
+  on two P-cores, adding the second prefetch reduced elapsed time by 3%. The next free address is
+  kept in `rcx`: dcc64 drops the REX prefix of `prefetchw` with registers `r8` through `r15`.
 - **A small block within its class is resized without leaving the fast path.** `ShardReallocMem`
   looks the block up in the segment map, reads the class size from the page descriptor and returns
   the same pointer while the new size is within the class and not below a quarter of it, whichever
@@ -250,6 +250,9 @@ Blocks above 1 MB.
   within the reservation it commits pages in place, beyond it the block moves - no more moves than
   doublings. Addresses are plentiful in Win64, and a reservation without committed memory takes
   neither memory nor commit charge.
+- For large blocks, `AllocMem` relies on Windows to supply zeroes in newly committed pages.
+  When a block comes from the cache, it clears the requested bytes within the old committed range,
+  including any data retained after an earlier shrink.
 - **A cache of freed blocks shared by the process** - up to 32 blocks and 128 MB of committed memory,
   under an SRW lock; only the choice and the reordering happen under it, system calls come after.
   The cache is shared rather than per thread because large buffers are often allocated by one thread
@@ -270,12 +273,13 @@ Blocks above 1 MB.
 In place: a small block while the new size is within its class and not below a quarter of it (the
 fast path, above); a medium block of the own thread - always when shrinking, and when growing if a
 free chunk follows; a large block - within its reservation (one shrunk by no more than half is left
-alone). Otherwise the block moves, with headroom when growing: a half plus 32 bytes for small blocks,
-a quarter for medium ones, 1/16 for large ones. Without the 32 bytes a short string appended
-character by character moves to the next class on every step (16 → 32 → 64 → 96 ...), and XPath over
-a libxml2 DOM ran 8 % longer (81.7 against 75.3 ms). With a quarter instead of a half a string grown
-by concatenation moves twice as often: AppBench `concat` ran 4-5 % longer and `arrays` 1-2 %, for
-2-5 % less memory held in `concat`, `json` and `objects`.
+alone). When growth requires a move, requests up to 2048 bytes get a target size of twice the
+request plus 32 bytes. Larger small requests get half the request plus 32 bytes of extra space,
+medium requests get a quarter extra and large requests get 1/16 extra. The allocator rounds the
+target to a supported size. In a single-threaded Delphi test that appended 16 short fragments
+per string, increasing the multiplier from 1.5 to 2 reduced moves by 22-23% and elapsed time by
+3.7-4.2%. The extra capacity costs memory while buffers stay live: in a separate test with 32,768
+growing buffers, process private bytes increased by 64.3 MiB versus 59.9 MiB for the same payload.
 
 ## Known behaviour
 
